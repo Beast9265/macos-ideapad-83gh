@@ -1,0 +1,147 @@
+name: Build 83GH CPU Metal diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      EXPECTED_BUNDLE_SHA: 01d3485de5753e6f8e5bf7eb90ad3a71b45fbe829a680bb51d59f985b99d3f39
+    steps:
+      - name: Checkout pinned renderer source
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/xnulinux
+          ref: 4dd4027498bb24ceaf84b9903b94004a89b9d973
+          path: upstream
+          sparse-checkout: |
+            gpu/xnu-cpu-metal
+            LICENSES
+          persist-credentials: false
+
+      - name: Locate matching upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate 'repos/AFK-surf/xnulinux/releases?per_page=100' \
+            --jq '.[] | {tag_name, assets: [.assets[] | {name, digest, browser_download_url}]}' > releases.jsonl
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          expected = os.environ["EXPECTED_BUNDLE_SHA"]
+          candidates = [json.loads(line) for line in Path("releases.jsonl").read_text().splitlines() if line.strip()]
+          matches = []
+          for release in candidates:
+              assets = {a["name"]: a for a in release["assets"]}
+              bundle = assets.get("XnuCpuMetal.bundle.tar.gz")
+              if not bundle:
+                  continue
+              if bundle.get("digest") == "sha256:" + expected:
+                  matches.append((release["tag_name"], bundle["browser_download_url"]))
+                  break
+              sums = assets.get("SHA256SUMS")
+              if sums and not bundle.get("digest"):
+                  try:
+                      with urllib.request.urlopen(sums["browser_download_url"], timeout=15) as response:
+                          content = response.read().decode()
+                      if any(line.split() and line.split()[0] == expected and "XnuCpuMetal.bundle.tar.gz" in line
+                             for line in content.splitlines()):
+                          matches.append((release["tag_name"], bundle["browser_download_url"]))
+                          break
+                  except Exception as exc:
+                      print("Checksum lookup failed:", release["tag_name"], exc)
+          if not matches:
+              raise SystemExit("Matching upstream release not found; refusing to link against a different bridge")
+          tag, url = matches[0]
+          print("Matched release:", tag)
+          Path("bundle-url.txt").write_text(url)
+          PY
+          curl --fail --location --retry 3 "$(cat bundle-url.txt)" -o bundle.tar.gz
+          printf '%s  bundle.tar.gz\n' "$EXPECTED_BUNDLE_SHA" | shasum -a 256 -c -
+          mkdir extracted
+          tar -xzf bundle.tar.gz -C extracted
+
+      - name: Patch IOSurface bounds checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("upstream/gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm")
+          s = p.read_text()
+          start = s.index("    if (!base || bpr == 0) return false;", s.index("static bool xcmIOSurfacePlaneLayout("))
+          end = s.index("    *outBase = base;", start)
+          replacement = r'''    // 83GH diagnostic: validate the actual strided copy, not a hypothetical tight layout.
+              size_t row = 0, span = 0, prefix = 0;
+              bool valid = rootBase && base && bpr && allocSz &&
+                  !__builtin_mul_overflow((size_t)width, xcmPixelFormatBpp(fmt), &row) &&
+                  row && bpr >= row &&
+                  !__builtin_mul_overflow((size_t)height - 1, bpr, &prefix) &&
+                  !__builtin_add_overflow(prefix, row, &span);
+              uintptr_t r = (uintptr_t)rootBase, b = (uintptr_t)base;
+              if (valid)
+                  valid = b >= r && b - r <= allocSz && span <= allocSz - (b - r);
+              if (!valid || (row && bpr / row >= 16)) {
+                  fprintf(stderr, "[83gh-surface] sid=%u pf=0x%08x fmt=%lu plane=%lu planes=%zu texture=%lux%lu surface=%zux%zu bpr=%zu row=%zu alloc=%zu span=%zu base=%p root=%p valid=%d\n",
+                      (unsigned)IOSurfaceGetID(surf), (unsigned)IOSurfaceGetPixelFormat(surf),
+                      (unsigned long)fmt, (unsigned long)plane, planeCount,
+                      (unsigned long)width, (unsigned long)height,
+                      IOSurfaceGetWidth(surf), IOSurfaceGetHeight(surf), bpr, row, allocSz,
+                      span, base, rootBase, (int)valid);
+              }
+              if (!valid) return false;
+          '''
+          p.write_text(s[:start] + replacement + s[end:])
+          PY
+          git -C upstream diff -- gpu/xnu-cpu-metal/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm > surface-diagnostic.patch
+          test -s surface-diagnostic.patch
+
+      - name: Compile and sign arm64e plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD/upstream/gpu/xnu-cpu-metal"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          BUNDLE="$(find "$PWD/extracted" -type d -name XnuCpuMetal.bundle -print -quit)"
+          test -n "$BUNDLE"
+          test -s "$BUNDLE/Contents/Frameworks/libxnu_m2v.dylib"
+          xcodebuild -version
+          xcrun clang++ --version
+          mkdir -p out
+          xcrun clang++ -arch arm64e -bundle -O2 -std=c++20 -fobjc-arc -fblocks \
+             -mmacosx-version-min=26.1 -isysroot "$SDK" \
+             -F"$SDK/System/Library/PrivateFrameworks" \
+             -I"$ROOT/src/xnu-m2v-bridge/include" \
+             -I"$ROOT/src/xnu-cpu-metal-bundle" \
+             "$ROOT/src/xnu-cpu-metal-bundle/XnuCpuMetalPlugin.mm" \
+             -L"$BUNDLE/Contents/Frameworks" -lxnu_m2v \
+             -Wl,-rpath,@loader_path/../Frameworks \
+             -framework Foundation -framework Metal -framework IOKit \
+             -framework IOSurface -framework IOGPU \
+             -o out/XnuCpuMetal
+          codesign --force --sign - out/XnuCpuMetal
+          codesign --verify --verbose=4 out/XnuCpuMetal
+          lipo -info out/XnuCpuMetal
+          otool -L out/XnuCpuMetal
+          codesign -dv --verbose=4 out/XnuCpuMetal
+          strings out/XnuCpuMetal | grep -F '[83gh-surface]'
+          cp surface-diagnostic.patch out/
+          cp -R "$ROOT/src/xnu-cpu-metal-bundle" out/source
+          cp "$ROOT/src/xnu-m2v-bridge/include/xnu_m2v.h" out/source/
+          cp -R upstream/LICENSES out/
+          printf 'Upstream source: AFK-surf/xnulinux@4dd4027498bb24ceaf84b9903b94004a89b9d973\nUpstream bundle SHA256: %s\n' "$EXPECTED_BUNDLE_SHA" > out/build-info.txt
+
+      - name: Upload renderer and corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: XnuCpuMetal-arm64e
+          path: out/
+          if-no-files-found: error
