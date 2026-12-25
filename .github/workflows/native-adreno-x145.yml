@@ -1,0 +1,85 @@
+name: Build native Adreno X1-45 Metal bundle
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/native-adreno-x145.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MAC_HOST: local
+      X1_NM_WORK: x1-native-metal-83gh
+      X1_PHOTOS_XR: '0'
+      X1_PHOTOS_XR_X145_WS: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Checkout known X1-45 port
+        uses: actions/checkout@v4
+        with:
+          repository: FlintyLemming/snapdragon-hackintosh-x1
+          ref: bc2de4b749468e97e4e0ac5f9ed1394983eb52ad
+          path: upstream
+          persist-credentials: false
+
+      - name: Install upstream build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          for formula in python meson ninja bison flex pkgconf; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+          if [ ! -x "$(brew --prefix)/opt/llvm@22/bin/llvm-objcopy" ] && [ ! -x "$(brew --prefix)/opt/llvm/bin/llvm-objcopy" ]; then
+            brew install llvm
+          fi
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup run nightly rustc --version
+
+      - name: Prepare pinned NativeMetal and Mesa
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash tools/stage4-native-metal/prepare-sources-on-mac.sh
+
+      - name: Build and sign NativeAdrenoMetalV2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash tools/stage4-native-metal/build-bundle-on-mac.sh
+
+      - name: Verify and package native GPU plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="$PWD/upstream/build/stage4-native-metal/NativeAdrenoMetalV2.bundle"
+          EXE="$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          test -s "$EXE"
+          lipo -info "$EXE"
+          lipo -archs "$EXE" | grep -qw arm64e
+          codesign --verify --strict "$BUNDLE"
+          codesign -dv --verbose=4 "$BUNDLE" 2>&1 | tee signature.txt
+          otool -L "$EXE"
+          mkdir -p out
+          ditto -c -k --keepParent "$BUNDLE" out/NativeAdrenoMetalV2.bundle.zip
+          cp signature.txt out/
+          cp -R upstream/tools/stage4-native-metal out/build-sources
+          printf '%s\n' 'FlintyLemming/snapdragon-hackintosh-x1@bc2de4b749468e97e4e0ac5f9ed1394983eb52ad' 'UniXNU/NativeMetal@f884d7ea60213e366d6b3da4d3427ac151b41ad2' 'Mesa@85fda3b36405bcaea8bffc64aa4f2651dc90770d' > out/build-info.txt
+          (cd out && shasum -a 256 NativeAdrenoMetalV2.bundle.zip > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetalV2-X1-45-arm64e
+          path: out/
+          if-no-files-found: error
