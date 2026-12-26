@@ -1,0 +1,200 @@
+name: Build X1-45 Metal with QuartzCore surface synchronization
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/native-adreno-x145-surface-sync.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      MAC_HOST: local
+      X1_NM_WORK: x1-native-metal-83gh
+      X1_PHOTOS_XR: '0'
+      X1_PHOTOS_XR_X145_WS: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Checkout known X1-45 port
+        uses: actions/checkout@v4
+        with:
+          repository: FlintyLemming/snapdragon-hackintosh-x1
+          ref: bc2de4b749468e97e4e0ac5f9ed1394983eb52ad
+          path: upstream
+          persist-credentials: false
+
+      - name: Port upstream QuartzCore IOSurface synchronization
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          # Source: sqlsec/Snapdragon-Hackintosh@2c65cff6dbbc4b9d576a35dfa07c4706f50223e1
+          # Paths and x1e -> x1 context adapted to pinned ASUS frontend.
+          cat > /tmp/83gh-cg-sync.patch <<'PATCH_EOF'
+          diff --git a/tools/stage4-native-metal/prepare-frontend.py b/tools/stage4-native-metal/prepare-frontend.py
+          --- a/tools/stage4-native-metal/prepare-frontend.py
+          +++ b/tools/stage4-native-metal/prepare-frontend.py
+          @@ -238,6 +238,72 @@ def streamline_submissions(text):
+               return text
+           
+           
+          +def wait_for_cg_surface_writes(text):
+          +    """Finish CoreGraphics' accelerated IOSurface writes before the CPU can map them.
+          +
+          +    QuartzCore's CG contexts only commit and call -waitUntilScheduled; ImageIO
+          +    then calls IOSurfaceLock and reads the pixels. On Apple GPUs that lock waits
+          +    for the GPU, through the accelerator's IOSurfaceDeviceCache. This driver
+          +    does not register one, so the lock returns early and exports lose whatever
+          +    the GPU has not drawn yet. Wait here instead, for that one caller only:
+          +    WindowServer, on-screen drawables and an app's own command buffers keep the
+          +    normal meaning of -waitUntilScheduled. X1E_CG_SURFACE_WAIT=0 turns it off.
+          +    """
+          +    marker = "    BOOL _writesDirectSurface;\n"
+          +    text = replace_once(text, marker, marker + "    BOOL _x1eWritesSurface; // set before _commitRegState becomes 2\n")
+          +    marker = "    if (explicitWrites.count > 0 || !writeRanges.empty()) {\n"
+          +    text = replace_once(text, marker, """    BOOL x1eWritesSurface = explicitWrites.count > 0;
+          +    for (const NMV2PhysRange &r : writeRanges)
+          +        if (r.iosurfaceId || r.fallbackSurfPtr) x1eWritesSurface = YES;
+          +""" + marker)
+          +    text = replace_once(text, """    [_waitCond lock];
+          +    _commitRegState = 2u;
+          +""", """    [_waitCond lock];
+          +    _x1eWritesSurface = x1eWritesSurface;
+          +    _commitRegState = 2u;
+          +""")
+          +    text = replace_once(text, "- (void)waitUntilScheduled {\n", """static bool x1e_cg_surface_wait_caller(const void *pc) {
+          +    static const char *opt = getenv("X1E_CG_SURFACE_WAIT");
+          +    if ((opt && *opt == '0') || nm_v2_is_window_server_proc()) return false;
+          +    Dl_info info;
+          +    return dladdr(pc, &info) && info.dli_fname &&
+          +           strstr(info.dli_fname, "/QuartzCore.framework/") != nullptr;
+          +}
+          +- (void)waitUntilScheduled {
+          +    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+          +""")
+          +    return replace_once(text, """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+          +            break;
+          +        }
+          +        [_waitCond wait];
+          +    }
+          +    [_waitCond unlock];
+          +}
+          +- (void)waitUntilCompleted {
+          +""", """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+          +            x1eFinish = _x1eWritesSurface && !reentrant && !onPresentQ;
+          +            break;
+          +        }
+          +        [_waitCond wait];
+          +    }
+          +    [_waitCond unlock];
+          +    if (x1eFinish && x1e_cg_surface_wait_caller(x1eCaller)) { nm_v2_diag_logf("[83gh-cg-sync] waiting for QuartzCore surface write"); [self waitUntilCompleted]; }
+          +}
+          +- (void)waitUntilCompleted {
+          +""").replace("""(__bridge void *)st);
+          +    [_waitCond lock];
+          +    for (;;) {
+          +        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+          +        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+          +            x1eFinish""", """(__bridge void *)st);
+          +    BOOL x1eFinish = NO;
+          +    [_waitCond lock];
+          +    for (;;) {
+          +        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+          +        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+          +            x1eFinish""")
+          +
+          +
+           def replace_once(source, marker, replacement):
+               if source.count(marker) != 1:
+                   raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
+          @@ -393,6 +459,7 @@ def prepare(source, output):
+                   raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
+               text = order_surface_callbacks(text)
+               text = streamline_submissions(text)
+          +    text = wait_for_cg_surface_writes(text)
+               marker = "    uintptr_t _retainedRecent[64];"
+               text = replace_once(text, marker, marker + "\n    id _x1VideoLease;\n    BOOL _x1HasMultiPlane;\n    BOOL _x1InlineSafeWaitsAtCommit;")
+               marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
+          PATCH_EOF
+          git apply --check /tmp/83gh-cg-sync.patch
+          git apply /tmp/83gh-cg-sync.patch
+          python3 -m py_compile tools/stage4-native-metal/prepare-frontend.py
+          git diff --stat
+
+      - name: Install upstream build prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          for formula in python meson ninja bison flex pkgconf; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+          if [ ! -x "$(brew --prefix)/opt/llvm@22/bin/llvm-objcopy" ] && [ ! -x "$(brew --prefix)/opt/llvm/bin/llvm-objcopy" ]; then
+            brew install llvm
+          fi
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup run nightly rustc --version
+
+      - name: Prepare pinned NativeMetal and Mesa
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash tools/stage4-native-metal/prepare-sources-on-mac.sh
+
+      - name: Verify generated synchronization path
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 upstream/tools/stage4-native-metal/prepare-frontend.py \
+            "$HOME/$X1_NM_WORK/src/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" \
+            /tmp/83gh-generated.mm
+          grep -F 'BOOL x1eFinish = NO;' /tmp/83gh-generated.mm
+          grep -F '_x1eWritesSurface = x1eWritesSurface;' /tmp/83gh-generated.mm
+          grep -F '[83gh-cg-sync] waiting for QuartzCore surface write' /tmp/83gh-generated.mm
+          grep -F 'nm_v2_is_window_server_proc()) return false;' /tmp/83gh-generated.mm
+          rm /tmp/83gh-generated.mm
+
+      - name: Build and sign NativeAdrenoMetalV2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd upstream
+          bash tools/stage4-native-metal/build-bundle-on-mac.sh
+
+      - name: Verify and package native GPU plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="$PWD/upstream/build/stage4-native-metal/NativeAdrenoMetalV2.bundle"
+          EXE="$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          test -s "$EXE"
+          lipo -info "$EXE"
+          lipo -archs "$EXE" | grep -qw arm64e
+          strings "$EXE" > /tmp/83gh-bundle-strings.txt
+          grep -F '[83gh-cg-sync] waiting for QuartzCore surface write' /tmp/83gh-bundle-strings.txt
+          codesign --verify --strict "$BUNDLE"
+          codesign -dv --verbose=4 "$BUNDLE" 2>&1 | tee signature.txt
+          otool -L "$EXE"
+          mkdir -p out
+          ditto -c -k --keepParent "$BUNDLE" out/NativeAdrenoMetalV2.bundle.zip
+          cp signature.txt out/
+          cp -R upstream/tools/stage4-native-metal out/build-sources
+          printf '%s\n' 'FlintyLemming/snapdragon-hackintosh-x1@bc2de4b749468e97e4e0ac5f9ed1394983eb52ad' 'UniXNU/NativeMetal@f884d7ea60213e366d6b3da4d3427ac151b41ad2' 'Mesa@85fda3b36405bcaea8bffc64aa4f2651dc90770d' > out/build-info.txt
+          cp /tmp/83gh-cg-sync.patch out/
+          printf '%s\n' 'sqlsec/Snapdragon-Hackintosh@2c65cff6dbbc4b9d576a35dfa07c4706f50223e1 (QuartzCore synchronization; adapted to X1-45 frontend)' >> out/build-info.txt
+          (cd out && shasum -a 256 NativeAdrenoMetalV2.bundle.zip > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetalV2-X1-45-surface-sync-arm64e
+          path: out/
+          if-no-files-found: error
