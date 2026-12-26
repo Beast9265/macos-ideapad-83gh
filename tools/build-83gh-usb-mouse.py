@@ -144,6 +144,8 @@ def prepare(root,dvm,work):
 };
 '''+s[b:]
     s=single(s,'#include "../native-display/X1PlatformShared.h"','#include "X1PlatformShared.h"')
+    # Logical bus 2 is retained; hub-resume capacity is independent of active controller count.
+    s=single(s,"X1HubResume::kDefaultMaxBus == kNumControllers","X1HubResume::kDefaultMaxBus >= 2 && X1HubResume::kDefaultMaxBus >= kNumControllers")
     s=single(s,"            validMask[idx] = true;","""            if (!(mmioRead32(base, capLen + 0x04u) & 1u)) {
                 IOLog("[83gh-usb] controller did not halt; skipping\\n");
                 map->release();
@@ -269,7 +271,7 @@ def main():
                 candidates=[p for p in candidates if preferred[bundle] in str(p)]
             need(len(candidates)==1 and candidates[0].is_file(),"Ambiguous native descriptor "+bundle)
             natives.append(candidates[0])
-        with tempfile.TemporaryDirectory(prefix="touch-link-",dir=work) as tmp:
+        with tempfile.TemporaryDirectory(prefix="usb-link-",dir=work) as tmp:
             tmp=Path(tmp)
             baseline=tmp/"baseline.macho"
             need(build(root,dvm,seg,kernel,plan["keep"],natives+[Path(plan["hid"])],baseline,work/"baseline.log"),"Input baseline link failed")
@@ -301,7 +303,7 @@ def main():
         return
     need(os.access(cfg.parent,os.W_OK) and os.access(source.parent,os.W_OK),"USB not writable. Use sudo --install-only --apply")
     dst=source.parent/nameout
-    need(not any(Path(str(dst)+suf).exists() for suf in rec["hashes"]),"Existing touch payload")
+    need(not any(Path(str(dst)+suf).exists() for suf in rec["hashes"]),"Existing USB payload")
     need(cfg.read_text()==old,"Menu changed during build")
     for suf,h in rec["hashes"].items():
         dest=Path(str(dst)+suf)
@@ -310,9 +312,9 @@ def main():
             f.flush()
             os.fsync(f.fileno())
         need(sha(dest)==h,"USB verification failed")
-    backup=cfg.with_name(cfg.name+".backup-touch-"+str(time.time_ns()))
+    backup=cfg.with_name(cfg.name+".backup-usb-"+str(time.time_ns()))
     shutil.copyfile(cfg,backup)
-    tmp=cfg.with_name(cfg.name+".touch.tmp")
+    tmp=cfg.with_name(cfg.name+".usb.tmp")
     with tmp.open("x") as f:
         f.write(new)
         f.flush()
